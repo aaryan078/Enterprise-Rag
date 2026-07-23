@@ -3,8 +3,12 @@ backend/.env.*
 !backend/.env.example
 
 backend/venv/
-backend/__pycache__/
+backend/.venv/
+backend/**/__pycache__/
 backend/.pytest_cache/
-backend/*.pyc
+backend/**/*.pyc
 
 backend/uploads/
+backend/qdrant_data/
+backend/app.db
+backend/audit_log.jsonl

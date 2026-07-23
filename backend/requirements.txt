@@ -1,14 +1,32 @@
 fastapi
 uvicorn
-pypdf
-sentence-transformers
-qdrant-client
 python-multipart
-openai==1.3.9
-langchain
-langchain-groq
-groq
 python-dotenv
-huggingface-hub
+
+# Parsing / OCR
+pymupdf
+pytesseract
+pillow
+
+# Chunking
+langchain-text-splitters
+
+# Embeddings & reranking (local, CPU)
+sentence-transformers
+torch
+
+# Retrieval
 rank-bm25
+qdrant-client
+
+# Auth / RBAC
+pyjwt
+bcrypt
+sqlalchemy
+
+# Generation
+groq
 httpx
+
+# Used by exploratory scripts (test_hf_api.py)
+huggingface-hub

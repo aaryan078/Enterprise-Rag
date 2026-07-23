@@ -1,281 +1,151 @@
-import json
+import math
 import re
-from difflib import SequenceMatcher
-from pathlib import Path
-from typing import Any, Dict, List
+import threading
+from typing import Any, Dict, List, Optional
 
-import numpy as np
 from rank_bm25 import BM25Okapi
 
-# Global BM25 index (built from uploaded chunks and restored on startup)
+from app.constants import ADMIN_ROLE
+from app.services.embedding_service import encode_query
+from app.services.reranker_service import rerank
+from app.vectorstore.qdrant_db import build_role_filter, scroll_all_chunks, vector_search
+
+RRF_K = 60  # standard reciprocal-rank-fusion damping constant
+
+_index_lock = threading.Lock()
 bm25_index = None
-chunks_list = []
-STORAGE_PATH = Path(__file__).resolve().parents[2] / "uploads" / "indexed_chunks.json"
+chunks_list: List[Dict[str, Any]] = []
 
 STOPWORDS = {
-    "a",
-    "an",
-    "and",
-    "about",
-    "are",
-    "as",
-    "at",
-    "be",
-    "by",
-    "for",
-    "from",
-    "how",
-    "in",
-    "is",
-    "it",
-    "me",
-    "of",
-    "on",
-    "or",
-    "tell",
-    "that",
-    "the",
-    "this",
-    "to",
-    "what",
-    "who",
-    "with",
+    "a", "an", "and", "about", "are", "as", "at", "be", "by", "for", "from", "how",
+    "in", "is", "it", "me", "of", "on", "or", "tell", "that", "the", "this", "to",
+    "what", "who", "with",
 }
-
-
-def _sigmoid(values):
-    return 1 / (1 + np.exp(-values))
 
 
 def _tokenize(text: str) -> List[str]:
     return re.findall(r"\b\w+\b", text.lower())
 
 
-def _content_tokens(text: str) -> List[str]:
-    return [token for token in _tokenize(text) if token not in STOPWORDS]
+def _sigmoid(x: float) -> float:
+    return 1 / (1 + math.exp(-x))
 
 
-def _local_similarity_score(query: str, document: str) -> float:
-    query_tokens = set(_content_tokens(query))
-    document_tokens = set(_content_tokens(document))
-
-    if not query_tokens or not document_tokens:
-        return 0.0
-
-    overlap = len(query_tokens & document_tokens) / len(query_tokens)
-    ratio = SequenceMatcher(None, query.lower(), document.lower()).ratio()
-
-    exact_phrase_boost = 0.2 if query.lower().strip() in document.lower() else 0.0
-    token_presence_boost = 0.15 if any(token in document_tokens for token in query_tokens) else 0.0
-
-    score = 0.6 * overlap + 0.25 * ratio + exact_phrase_boost + token_presence_boost
-    return float(min(score, 1.0))
-
-
-def persist_chunks(chunks: List[str]):
-    STORAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STORAGE_PATH.write_text(json.dumps(chunks, ensure_ascii=True), encoding="utf-8")
-
-
-def load_persisted_chunks() -> List[str]:
-    if not STORAGE_PATH.exists():
-        return []
-
-    try:
-        chunks = json.loads(STORAGE_PATH.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return []
-
-    if not isinstance(chunks, list):
-        return []
-
-    cleaned_chunks = [chunk for chunk in chunks if isinstance(chunk, str) and chunk.strip()]
-    if cleaned_chunks:
-        build_bm25_index(cleaned_chunks)
-    return cleaned_chunks
-
-
-def rerank_results(query: str, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Re-rank search results using a local similarity scorer.
-    
-    Args:
-        query: User's search query
-        results: Initial results from hybrid search
-    
-    Returns:
-        Re-ranked results with local reranker scores
-    """
-    try:
-        if not results:
-            return results
-
-        for result in results:
-            result["reranker_score"] = _local_similarity_score(query, result["text"])
-
-        reranked = sorted(
-            results,
-            key=lambda item: (item["reranker_score"], item.get("combined_score", 0)),
-            reverse=True,
-        )
-
-        return reranked
-
-    except Exception as e:
-        print(f"❌ Re-ranking error: {e}")
-        return sorted(results, key=lambda x: x.get("combined_score", 0), reverse=True)
-
-
-def build_bm25_index(chunks: List[str]):
-    """
-    Build BM25 index for keyword search
-    This is called after each PDF upload
-    """
+def _build_bm25(chunks: List[Dict[str, Any]]) -> None:
     global bm25_index, chunks_list
+    valid_chunks = [chunk for chunk in chunks if chunk.get("text", "").strip()]
+    if not valid_chunks:
+        bm25_index = None
+        chunks_list = []
+        return
 
-    try:
-        tokenized_chunks = [_tokenize(chunk) for chunk in chunks if chunk.strip()]
-        normalized_chunks = [chunk for chunk in chunks if chunk.strip()]
-        if not tokenized_chunks:
-            bm25_index = None
-            chunks_list = []
-            return
-        bm25_index = BM25Okapi(tokenized_chunks)
-        chunks_list = normalized_chunks
-    except Exception as e:
-        print(f"Error building BM25 index: {e}")
+    tokenized = [_tokenize(chunk["text"]) for chunk in valid_chunks]
+    bm25_index = BM25Okapi(tokenized)
+    chunks_list = valid_chunks
 
 
-def semantic_search(query: str, limit: int = 5) -> List[Dict[str, Any]]:
-    """
-    Local similarity search over indexed chunks.
-    """
-    try:
-        if not chunks_list:
-            return []
+def rebuild_index_from_store() -> None:
+    """Rebuild the in-memory BM25 index from Qdrant (the single source of truth) on startup."""
+    with _index_lock:
+        _build_bm25(list(scroll_all_chunks()))
 
-        semantic_scores = [_local_similarity_score(query, chunk) for chunk in chunks_list]
 
-        top_indices = sorted(
-            range(len(semantic_scores)),
-            key=lambda index: float(semantic_scores[index]),
-            reverse=True,
-        )[:limit]
+def add_chunks(chunks: List[Dict[str, Any]]) -> None:
+    """Fold newly-uploaded chunks into the BM25 index without waiting for a restart."""
+    with _index_lock:
+        _build_bm25(chunks_list + chunks)
 
-        return [
+
+def _strip_text(chunk: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: value for key, value in chunk.items() if key != "text"}
+
+
+def semantic_search(query: str, limit: int = 10, role: Optional[str] = None) -> List[Dict[str, Any]]:
+    query_vector = encode_query(query)
+    results = vector_search(query_vector, limit=limit, query_filter=build_role_filter(role))
+    return [
+        {
+            "chunk_id": result.payload.get("chunk_id", str(result.id)),
+            "text": result.payload.get("text", ""),
+            "metadata": _strip_text(result.payload),
+            "score": float(result.score),
+            "search_type": "semantic",
+        }
+        for result in results
+    ]
+
+
+def _is_authorized(chunk: Dict[str, Any], role: Optional[str]) -> bool:
+    if role is None or role == ADMIN_ROLE:
+        return True
+    return role in chunk.get("allowed_roles", [])
+
+
+def keyword_search(query: str, limit: int = 10, role: Optional[str] = None) -> List[Dict[str, Any]]:
+    if bm25_index is None or not chunks_list:
+        return []
+
+    scores = bm25_index.get_scores(_tokenize(query))
+    ranked_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+
+    results = []
+    for index in ranked_indices:
+        if scores[index] <= 0 or len(results) >= limit:
+            break
+        chunk = chunks_list[index]
+        if not _is_authorized(chunk, role):
+            continue
+        results.append(
             {
-                "text": chunks_list[index],
-                "score": float(semantic_scores[index]),
-                "search_type": "semantic",
+                "chunk_id": chunk.get("chunk_id"),
+                "text": chunk["text"],
+                "metadata": _strip_text(chunk),
+                "score": float(scores[index]),
+                "search_type": "keyword",
             }
-            for index in top_indices
-        ]
-    except Exception as e:
-        print(f"Semantic search error: {e}")
-        return []
-
-
-def keyword_search(query: str, limit: int = 5) -> List[Dict[str, Any]]:
-    """
-    Keyword search using BM25
-    Finds exact keyword matches and variations
-    """
-    global bm25_index, chunks_list
-
-    try:
-        if bm25_index is None or not chunks_list:
-            return []
-
-        tokenized_query = _tokenize(query)
-        scores = bm25_index.get_scores(tokenized_query)
-
-        top_indices = sorted(
-            range(len(scores)), 
-            key=lambda i: scores[i], 
-            reverse=True
-        )[:limit]
-        
-        keyword_results = []
-        for idx in top_indices:
-            if scores[idx] > 0:  # Only include if there's a match
-                keyword_results.append({
-                    "text": chunks_list[idx],
-                    "score": scores[idx],
-                    "search_type": "keyword"
-                })
-        
-        return keyword_results
-    except Exception as e:
-        print(f"Keyword search error: {e}")
-        return []
-
-
-def hybrid_search(query: str, semantic_weight: float = 0.7, keyword_weight: float = 0.3, limit: int = 5) -> List[Dict[str, Any]]:
-    """
-    Hybrid search combining local similarity + keyword search, then local reranking.
-    
-    Pipeline:
-    1. Local similarity search
-    2. Keyword search (BM25)
-    3. Combine results (remove duplicates)
-    4. Re-rank with local similarity scorer
-    5. Return top results
-    
-    Args:
-        query: User's search query
-        semantic_weight: Weight for semantic search (0-1)
-        keyword_weight: Weight for keyword search (0-1)
-        limit: Number of results to return
-    
-    Returns:
-        List of re-ranked results with multiple score types
-    """
-    # Get results from both methods
-    semantic_results = semantic_search(query, limit=limit * 2)
-    keyword_results = keyword_search(query, limit=limit * 2)
-    
-    # Create a combined dictionary to avoid duplicates
-    combined = {}
-    
-    # Add semantic results
-    for result in semantic_results:
-        text = result["text"]
-        if text not in combined:
-            combined[text] = {"text": text, "semantic_score": 0, "keyword_score": 0, "search_types": set()}
-        combined[text]["semantic_score"] = result["score"]
-        combined[text]["search_types"].add("semantic")
-    
-    # Add keyword results
-    for result in keyword_results:
-        text = result["text"]
-        if text not in combined:
-            combined[text] = {"text": text, "semantic_score": 0, "keyword_score": 0, "search_types": set()}
-        combined[text]["keyword_score"] = min(result["score"] / 10.0, 1.0)
-        combined[text]["search_types"].add("keyword")
-    
-    # Calculate initial combined score (before re-ranking)
-    initial_results = []
-    for text, data in combined.items():
-        combined_score = (
-            data["semantic_score"] * semantic_weight +
-            data["keyword_score"] * keyword_weight
         )
-        
-        initial_results.append({
-            "text": text,
-            "combined_score": combined_score,
-            "semantic_score": data["semantic_score"],
-            "keyword_score": data["keyword_score"],
-            "search_types": list(data["search_types"])
-        })
-    
-    reranked_results = rerank_results(query, initial_results)
-    return reranked_results[:limit]
+    return results
 
 
-def search_documents(query: str, limit: int = 5) -> List[Dict[str, Any]]:
+def _reciprocal_rank_fusion(result_lists: List[List[Dict[str, Any]]], limit: int) -> List[Dict[str, Any]]:
+    fused: Dict[str, Dict[str, Any]] = {}
+
+    for results in result_lists:
+        for rank_index, item in enumerate(results):
+            key = item.get("chunk_id") or item["text"]
+            if key not in fused:
+                fused[key] = {**item, "rrf_score": 0.0, "search_types": set()}
+            fused[key]["rrf_score"] += 1.0 / (RRF_K + rank_index + 1)
+            fused[key]["search_types"].add(item["search_type"])
+
+    ranked = sorted(fused.values(), key=lambda item: item["rrf_score"], reverse=True)
+    for item in ranked:
+        item["search_types"] = sorted(item["search_types"])
+    return ranked[:limit]
+
+
+def hybrid_search(
+    query: str, limit: int = 5, candidate_pool: int = 20, role: Optional[str] = None
+) -> List[Dict[str, Any]]:
     """
-    Main search function - uses hybrid search
-    Returns both semantic and keyword matches
+    Pipeline: vector search + BM25 keyword search (both RBAC-filtered) -> reciprocal rank fusion
+    -> cross-encoder rerank.
     """
-    return hybrid_search(query, semantic_weight=0.7, keyword_weight=0.3, limit=limit)
+    semantic_results = semantic_search(query, limit=candidate_pool, role=role)
+    keyword_results = keyword_search(query, limit=candidate_pool, role=role)
+
+    fused = _reciprocal_rank_fusion([semantic_results, keyword_results], limit=candidate_pool)
+    if not fused:
+        return []
+
+    reranker_scores = rerank(query, [item["text"] for item in fused])
+    for item, score in zip(fused, reranker_scores):
+        item["reranker_score"] = score
+        item["confidence"] = _sigmoid(score)
+
+    fused.sort(key=lambda item: item["reranker_score"], reverse=True)
+    return fused[:limit]
+
+
+def search_documents(query: str, limit: int = 5, role: Optional[str] = None) -> List[Dict[str, Any]]:
+    return hybrid_search(query, limit=limit, role=role)
